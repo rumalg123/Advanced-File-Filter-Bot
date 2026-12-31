@@ -15,6 +15,7 @@ from core.cache.invalidation import CacheInvalidator
 from core.database.base import expired_premium_filter
 from core.concurrency.semaphore_manager import semaphore_manager
 from core.utils.logger import get_logger
+from repositories.premium_channels import premium_channel_cleanup_fields
 
 # Use TYPE_CHECKING to avoid circular imports
 if TYPE_CHECKING:
@@ -27,10 +28,11 @@ logger = get_logger(__name__)
 class BatchOptimizations:
     """Optimized batch operations using aggregation pipelines"""
     
-    def __init__(self, db_pool, cache_manager):
+    def __init__(self, db_pool, cache_manager, *, premium_channel_ids=()):
         self.db_pool = db_pool
         self.cache = cache_manager
         self.cache_invalidator = CacheInvalidator(cache_manager)
+        self.premium_channel_ids = tuple(premium_channel_ids)
 
     async def _invalidate_premium_caches(self, user_ids: List[int]) -> None:
         """Clear access decisions after any batch premium mutation attempt."""
@@ -313,7 +315,8 @@ class BatchOptimizations:
                         "is_premium": False,
                         "premium_activation_date": None,
                         "premium_expiry_date": None,
-                        "updated_at": datetime.now(UTC)
+                        "updated_at": datetime.now(UTC),
+                        **premium_channel_cleanup_fields(self.premium_channel_ids),
                     }}
                 ) for user_id in user_ids
             ]

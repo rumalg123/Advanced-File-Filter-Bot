@@ -31,6 +31,7 @@ import pytz
 from aiohttp import web
 #from dotenv import load_dotenv
 from pyrogram import Client, __version__
+from pyrogram.handlers import ChatMemberUpdatedHandler
 from pyrogram.raw.all import layer
 from core.utils.caption import CaptionFormatter
 from pyrogram.types import Message
@@ -51,6 +52,7 @@ from core.services.filter import FilterService
 from core.services.features import FeatureService
 from core.services.indexing import IndexingService, IndexRequestService
 from core.services.maintenance import MaintenanceService
+from core.services.premium_channels import PremiumChannelService
 from core.services.health_probes import register_probe_routes
 from core.utils.rate_limiter import RateLimiter
 from core.utils.subscription import SubscriptionManager
@@ -63,6 +65,7 @@ from repositories.connection import ConnectionRepository
 from repositories.filter import FilterRepository
 from repositories.features import FeatureRepository
 from repositories.media import MediaRepository
+from repositories.premium_channels import PremiumChannelRepository
 from repositories.user import UserRepository
 from core.cache.invalidation import CacheInvalidator
 from core.utils.error_formatter import ErrorMessageFormatter
@@ -209,6 +212,9 @@ class BotConfig:
 
         # Limits
         self.PREMIUM_DURATION_DAYS = self._settings.features.premium_duration_days
+        # These settings are seeded and normalized by BotSettingsService.
+        self.PREMIUM_CHANNEL_ACCESS = False
+        self.PREMIUM_CHANNELS: list[int] = []
         self.NON_PREMIUM_DAILY_LIMIT = self._settings.features.non_premium_daily_limit
         self.PREMIUM_PRICE = self._settings.features.premium_price
         self.MESSAGE_DELETE_SECONDS = self._settings.features.message_delete_seconds
@@ -358,6 +364,7 @@ class MediaSearchBot(Client):
         self.file_service: Optional[FileAccessService] = None
         self.broadcast_service: Optional[BroadcastService] = None
         self.maintenance_service: Optional[MaintenanceService] = None
+        self.premium_channel_service: Optional[PremiumChannelService] = None
         self.indexing_service: Optional[IndexingService] = None
         self.index_request_service: Optional[IndexRequestService] = None
         self.connection_service: Optional[ConnectionService] = None
@@ -601,6 +608,8 @@ class MediaSearchBot(Client):
                 BotCommand("unban", "✅ Unban a user"),
                 BotCommand("addpremium", "⭐ Add premium status"),
                 BotCommand("removepremium", "❌ Remove premium status"),
+                BotCommand("bannedusers", "List banned users"),
+                BotCommand("premiumusers", "List active premium users"),
             ]
 
             # Channel management commands
@@ -808,12 +817,21 @@ class MediaSearchBot(Client):
                 await semaphore_manager.update_limit(domain, limit)
             logger.info(f"Initialized concurrency limits: {concurrency_limits}")
             # Initialize repositories
+            premium_channel_ids = (self.config.PREMIUM_CHANNELS if self.config.PREMIUM_CHANNEL_ACCESS else [])
             self.user_repo = UserRepository(
                 self.db_pool,
                 self.cache,
                 premium_duration_days=self.config.PREMIUM_DURATION_DAYS,
-                daily_limit=self.config.NON_PREMIUM_DAILY_LIMIT
+                daily_limit=self.config.NON_PREMIUM_DAILY_LIMIT,
+                premium_channel_ids=premium_channel_ids,
             )
+            self.premium_channel_service = None
+            if self.config.PREMIUM_CHANNEL_ACCESS:
+                self.premium_channel_service = PremiumChannelService(
+                    self, PremiumChannelRepository(self.user_repo), premium_channel_ids,
+                )
+                await self.user_repo.create_index([('premium_channel_cleanup', 1)], sparse=True)
+                await self.user_repo.create_index([('premium_channel_bans.0', 1)], sparse=True)
             self.media_repo = MediaRepository(
                 self.db_pool, 
                 self.cache, 
@@ -968,6 +986,10 @@ class MediaSearchBot(Client):
             self.bot_id = me.id
             self.bot_username = me.username
             self.bot_name = me.first_name
+            if self.premium_channel_service:
+                self.handler_manager.add_handler(ChatMemberUpdatedHandler(
+                    self.premium_channel_service.on_chat_member_update,
+                ))
 
             logger.info(
                 f"{self.bot_name} with Pyrogram v{__version__} (Layer {layer}) "
@@ -1287,6 +1309,8 @@ class MediaSearchBot(Client):
 
                 # Run premium cleanup
                 cleanup_result = await self.user_repo.cleanup_expired_premium()
+                if self.premium_channel_service:
+                    await self.premium_channel_service.retry_pending_access()
 
                 if cleanup_result.get('expired_count', 0) > 0:
                     logger.info(

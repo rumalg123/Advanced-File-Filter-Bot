@@ -49,17 +49,20 @@ async def test_ban_mutations_read_current_status_even_when_cache_disagrees(stora
 
 
 @pytest.mark.asyncio
-async def test_ban_unban_preserve_premium_download_quota_and_lifetime_requests(storage,monkeypatch):
+async def test_ban_unban_revoke_premium_and_preserve_download_quota_and_lifetime_requests(storage,monkeypatch):
     repo,cache,db=await user_repository(storage,monkeypatch)
     await db.users.update_one({'_id':42},{'$set':{'is_premium':True,'daily_retrieval_count':7,
         'warning_count':3,'daily_request_count':2,'total_requests':100}})
     assert (await repo.ban_user(42,'QA reason'))[0]
+    banned = await db.users.find_one({'_id': 42})
+    assert banned['banned_at'] and not banned['is_premium']
+    assert not (await repo.update_premium_status(42, True))[0]
     assert not (await repo.ban_user(42,'replacement reason'))[0]
     assert (await repo.unban_user(42))[0]
     assert not (await repo.unban_user(42))[0]
     doc=await db.users.find_one({'_id':42})
     assert doc['status']=='active' and doc['ban_reason'] is None
     assert doc['warning_count']==doc['daily_request_count']==0
-    assert doc['is_premium'] and doc['daily_retrieval_count']==7 and doc['total_requests']==100
+    assert not doc['is_premium'] and doc['daily_retrieval_count']==7 and doc['total_requests']==100
     assert not (await repo.ban_user(123456,'QA'))[0]
     assert not (await repo.unban_user(123456))[0]

@@ -435,6 +435,9 @@ class BotSettingsHandler(BaseHandler):
             else:
                 instruction = "Send the new value (comma-separated for multiple values):"
             example = "Example: value1, value2, value3" if key != 'FILE_STORE_CHANNEL' else "Example: -100123 -100456"
+            if key == 'PREMIUM_CHANNELS':
+                instruction = "Send the private channel IDs separated by commas. Use Reset to Default to clear the list."
+                example = "Enter -1001234567890, -1009876543210"
 
             text = (
                 f"✏️ <b>Editing: {self._get_display_name(key)}</b>\n\n"
@@ -860,6 +863,8 @@ class BotSettingsHandler(BaseHandler):
             'CHANNELS': 'Indexing Channels',
             'AUTH_USERS': 'Force-Sub Exempt Users',
             'AUTH_CHANNEL': 'Force-Sub Channels',
+            'PREMIUM_CHANNELS': 'Premium Channel IDs',
+            'PREMIUM_CHANNEL_ACCESS': 'Premium Channel Access',
             'AUTH_GROUPS': 'Force-Sub Groups',
             'FORCE_SUB_INVITE_EXPIRE_MINUTES': 'Invite Expiry (min)',
             'FORCE_SUB_INVITE_MEMBER_LIMIT': 'Invite Member Limit',

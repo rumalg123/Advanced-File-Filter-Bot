@@ -2,6 +2,7 @@ import random
 import html
 import re
 import uuid
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Optional, List
 
@@ -135,9 +136,17 @@ class RequestHandler(BaseHandler):
 
         if should_ban:
             # Auto-ban the user
-            success, banned_user = await self.bot.user_repo.auto_ban_for_request_abuse(user_id)
+            channels = getattr(self.bot, 'premium_channel_service', None)
+            async with channels.user_lock(user_id) if channels else nullcontext():
+                success, banned_user = await self.bot.user_repo.auto_ban_for_request_abuse(user_id)
 
             if success:
+                if channels:
+                    try:
+                        await channels.reconcile_user_access(user_id)
+                    except Exception as error:
+                        logger.warning('Premium channel updates for auto-banned user %s will retry (%s)',
+                                       user_id, type(error).__name__)
                 # Notify user about ban
                 ban_msg = (
                     ErrorMessageFormatter.format_access_denied("You have been banned from using this bot") + "\n"

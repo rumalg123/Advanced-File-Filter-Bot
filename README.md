@@ -424,7 +424,7 @@ Only media operations use the optional multi-database manager. Users, settings, 
 
 ### Settings menu labels and help
 
-`/bsetting` lists all 65 active settings alphabetically by the displayed label, across
+`/bsetting` lists all 67 active settings alphabetically by the displayed label, across
 nine pages. Each detail view shows the configuration key, purpose, current/default
 values and type. Units and effects are explained in the description. Existing
 keys, saved values and callback identifiers are unchanged; reopen `/bsetting`
@@ -888,7 +888,7 @@ quota; delivery cannot exceed its reserved media budget.
 
 | Area | Commands |
 |---|---|
-| Users/access | `/users`, `/ban user_id [reason]`, `/unban user_id`, `/addpremium user_id [Nd]`, `/removepremium user_id` |
+| Users/access | `/users`, `/bannedusers`, `/premiumusers`, `/ban user_id [reason]`, `/unban user_id`, `/addpremium user_id [Nd]`, `/removepremium user_id` |
 | Broadcast | `/broadcast` by replying to a message, `/stop_broadcast`, `/reset_broadcast_limit` |
 | Channels/indexing | `/add_channel`, `/remove_channel`, `/list_channels`, `/toggle_channel`, `/setskip number` |
 | Files | `/delete` by replying to media, `/deleteall keyword` |
@@ -921,6 +921,42 @@ resetting the free download count to zero. Free quotas use UTC calendar days;
 atomic reservations prevent concurrent downloads from exceeding the limit,
 and known unsent files refund unused slots. Configured admin/owner bypasses
 remain intact. No manual MongoDB migration is needed for these fixes.
+
+#### Premium channels
+
+In `/bsetting`, enter comma-separated private broadcast channel IDs in
+**Premium Channel IDs**, set **Premium Channel Access** to **True**, and restart
+the bot. Give the bot **Invite Users** and **Ban Users** permission in each
+channel. Keep these channels separate from force-subscription channels and
+restrict any other invite links managed by channel admins.
+
+`/addpremium` sends a private invite for each channel the user has yet to join.
+An invite has a one-member limit and expires within 24 hours or at premium
+expiry, whichever comes first. The bot revokes it when it receives the join
+update. The private message explains the one-member limit and shows the UTC
+expiry. If the user blocked the bot or an invite failed, resolve the issue and
+repeat `/addpremium` to send fresh links using the current grant.
+
+The hourly job removes expired subscribers, including users who already belonged
+to the channels before deployment. `/removepremium` also starts channel cleanup.
+These removals lift the temporary ban immediately so the user can rejoin through
+a later invite.
+
+Manual and automatic bot bans revoke premium immediately. With channel access
+enabled, the bot revokes open invites and places a channel ban on affected
+members. `/unban` lifts channel bans placed by this workflow and restores free
+bot access. A new premium grant is required for a new invitation. The hourly job
+retries unfinished Telegram operations. Channel owners and admins must be
+handled by a channel owner. Setting **Premium Channel Access** to **False** and
+restarting pauses pending channel work and invite delivery. Bans issued while
+the feature is off revoke premium and apply at the bot level.
+Existing invite links expire on their assigned schedule. MongoDB adds the
+new settings and membership work fields automatically.
+
+Admins can use `/bannedusers` and `/premiumusers` in a private chat with the bot.
+The reports include user IDs and names, with the reason and date for bans or
+the activation and expiry dates for active premium grants. Longer reports are
+sent as UTF-8 `.txt` files.
 
 Primary-admin-only commands:
 

@@ -298,6 +298,18 @@ class CommandHandler(BaseHandler):
             )
             self._register_handler(
                 MessageHandler(
+                    self.admin_handler.banned_users_command,
+                    filters.command("bannedusers") & filters.user(self.bot.config.ADMINS)
+                )
+            )
+            self._register_handler(
+                MessageHandler(
+                    self.admin_handler.premium_users_command,
+                    filters.command("premiumusers") & filters.user(self.bot.config.ADMINS)
+                )
+            )
+            self._register_handler(
+                MessageHandler(
                     self.admin_handler.ban_command,
                     filters.command("ban") & filters.user(self.bot.config.ADMINS)
                 )

@@ -18,6 +18,7 @@ from core.utils.error_formatter import ErrorMessageFormatter
 from core.utils.logger import get_logger
 from core.utils.validators import normalize_expiry_date, is_premium_valid, get_days_remaining, is_admin
 from core.utils.quota_calendar import QuotaReservation, quota_day_utc
+from repositories.premium_channels import premium_channel_cleanup_fields
 
 logger = get_logger(__name__)
 
@@ -59,6 +60,7 @@ class User:
     total_requests: int = 0  # Lifetime total
     created_at: datetime = None
     updated_at: datetime = None
+    banned_at: Optional[datetime] = None
 
     def __post_init__(self):
         if self.created_at is None:
@@ -70,10 +72,12 @@ class User:
 class UserRepository(BaseRepository[User], AggregationMixin):
     """Repository for user operations"""
 
-    def __init__(self, db_pool, cache_manager, premium_duration_days=30, daily_limit=10):
+    def __init__(self, db_pool, cache_manager, premium_duration_days=30, daily_limit=10,
+                 *, premium_channel_ids=()):
         super().__init__(db_pool, cache_manager, "users")
         self.premium_duration_days = premium_duration_days
         self.daily_limit = daily_limit
+        self.premium_channel_ids = tuple(premium_channel_ids)
         self.ttl = CacheTTLConfig()
 
         # Initialize cache invalidator
@@ -82,7 +86,9 @@ class UserRepository(BaseRepository[User], AggregationMixin):
 
         # Initialize batch optimizations
         if BATCH_OPTIMIZATIONS_AVAILABLE:
-            self.batch_ops = BatchOptimizations(db_pool, cache_manager)
+            self.batch_ops = BatchOptimizations(
+                db_pool, cache_manager, premium_channel_ids=self.premium_channel_ids,
+            )
         else:
             self.batch_ops = None
 
@@ -91,6 +97,8 @@ class UserRepository(BaseRepository[User], AggregationMixin):
         data = asdict(user)
         data['_id'] = data.pop('id')
         data['status'] = user.status.value
+        if data.get('banned_at'):
+            data['banned_at'] = data['banned_at'].isoformat()
         # Convert dates to ISO format for JSON serialization
         if data.get('premium_activation_date'):
             data['premium_activation_date'] = data['premium_activation_date'].isoformat()
@@ -112,15 +120,22 @@ class UserRepository(BaseRepository[User], AggregationMixin):
         data['status'] = UserStatus(data.get('status', 'active'))
         # PH-022 internal, bounded quota ledger is not part of public User DTO.
         data.pop('quota_delivery_ledger', None)
+        data.pop('premium_channel_cleanup', None)
+        data.pop('premium_channel_invites', None)
+        data.pop('premium_channel_bans', None)
 
-        # Parse dates
-        if data.get('premium_activation_date'):
-            if isinstance(data['premium_activation_date'], str):
-                data['premium_activation_date'] = datetime.fromisoformat(data['premium_activation_date'])
+        if isinstance(data.get('banned_at'), str):
+            data['banned_at'] = datetime.fromisoformat(data['banned_at'])
 
-        if data.get('premium_expiry_date'):
-            if isinstance(data['premium_expiry_date'], str):
-                data['premium_expiry_date'] = datetime.fromisoformat(data['premium_expiry_date'])
+        # Older premium documents may have an invalid or missing expiry.
+        for field in ('premium_activation_date', 'premium_expiry_date'):
+            value = data.get(field)
+            if isinstance(value, str):
+                try:
+                    value = datetime.fromisoformat(value)
+                except ValueError:
+                    value = None
+            data[field] = value if isinstance(value, datetime) else None
 
         if data.get('last_retrieval_date'):
             if isinstance(data['last_retrieval_date'], str):
@@ -224,9 +239,16 @@ class UserRepository(BaseRepository[User], AggregationMixin):
         user = await self.get_user(user_id, use_cache=False)
         if not user:
             return False, ErrorMessageFormatter.format_not_found("User") + " in database. User must have used the bot before.", None
-            # Check if already banned
         if user.status == UserStatus.BANNED:
-            ban_date = user.updated_at.strftime('%Y-%m-%d %H:%M:%S') if user.updated_at else 'Unknown'
+            # Older bot releases allowed a banned profile to retain its grant.
+            if user.is_premium:
+                updated = await self._update_moderation(
+                    user_id, {'status': 'banned', 'is_premium': True},
+                    {'updated_at': '$$NOW'},
+                )
+                if updated is not None:
+                    return True, ErrorMessageFormatter.format_success('Premium revoked for the banned user.'), updated
+            ban_date = user.banned_at.strftime('%Y-%m-%d %H:%M:%S UTC') if user.banned_at else 'Unknown'
             return False, (
                 ErrorMessageFormatter.format_error("User is already banned!", title="Already Banned") + "\n\n"
                 f"<b>User ID:</b> <code>{user_id}</code>\n"
@@ -234,24 +256,10 @@ class UserRepository(BaseRepository[User], AggregationMixin):
                 f"<b>Reason:</b> {html.escape(str(user.ban_reason or 'No reason provided'))}\n"
                 f"<b>Banned on:</b> {ban_date}"
             ), user
-        update_data = {
-            'status': UserStatus.BANNED.value,
-            'ban_reason': reason,
-            'updated_at': datetime.now(UTC)
-        }
-
-        success = await self.update(user_id, update_data)
-
-        if success:
-            await self.cache_invalidator.invalidate_user_and_banned(user_id)
-            # Update cache with banned users list
-            await self.refresh_banned_users_cache()
-            user.status = UserStatus.BANNED
-            user.ban_reason = reason
-            user.updated_at = datetime.now(UTC)
-            logger.info(f"User {user_id} banned and cache updated")
-
-        return success, ErrorMessageFormatter.format_success("User banned successfully!") if success else ErrorMessageFormatter.format_failed("to ban user"), user
+        updated = await self._write_ban(user_id, reason)
+        if updated is not None:
+            return True, ErrorMessageFormatter.format_success('User banned and premium access revoked.'), updated
+        return False, ErrorMessageFormatter.format_failed('to ban user'), user
 
     async def unban_user(self, user_id: int) -> Tuple[bool, str, Optional[User]]:
         """Unban a user"""
@@ -262,31 +270,54 @@ class UserRepository(BaseRepository[User], AggregationMixin):
         if user.status != UserStatus.BANNED:
             return False, ErrorMessageFormatter.format_error(f"User <code>{user_id}</code> is not banned!"), user
 
-        # Reset request-related counters when unbanning
-        update_data = {
+        updated = await self._update_moderation(user_id, {'status': 'banned'}, {
             'status': UserStatus.ACTIVE.value,
             'ban_reason': None,
-            'warning_count': 0,  # Reset warnings
-            'daily_request_count': 0,  # Reset daily count
+            'banned_at': None,
+            'warning_count': 0,
+            'daily_request_count': 0,
             'last_warning_date': None,
-            'updated_at': datetime.now(UTC)
-        }
+            'updated_at': '$$NOW',
+        })
+        if updated is not None:
+            return True, ErrorMessageFormatter.format_success('User unbanned. Request counters have been reset.'), updated
+        return False, ErrorMessageFormatter.format_failed('to unban user'), user
 
-        success = await self.update(user_id, update_data)
+    async def _write_ban(self, user_id: int, reason: str, *, min_warnings: int | None = None):
+        selector = {'status': {'$ne': 'banned'}}
+        if min_warnings is not None:
+            selector['warning_count'] = {'$gte': min_warnings}
+        return await self._update_moderation(user_id, selector, {
+            'status': 'banned', 'ban_reason': {'$literal': reason},
+            'banned_at': '$$NOW', 'updated_at': '$$NOW',
+        })
 
-        if success:
-            await self.cache_invalidator.invalidate_user_and_banned(user_id)
-            await self.refresh_banned_users_cache()
+    async def _update_moderation(self, user_id: int, selector: dict, fields: dict):
+        # A single update revokes the grant and records any channel work using
+        # the entitlement at write time, including old documents without dates.
+        fields.update(is_premium=False, premium_activation_date=None, premium_expiry_date=None)
+        if self.premium_channel_ids:
+            cleanup = premium_channel_cleanup_fields(self.premium_channel_ids)['premium_channel_cleanup']
+            fields['premium_channel_cleanup'] = {'$cond': [
+                {'$or': [
+                    {'$eq': ['$is_premium', True]},
+                    {'$gt': [{'$size': {'$objectToArray': {'$ifNull': ['$premium_channel_invites', {}]}}}, 0]},
+                ]},
+                {'$literal': cleanup}, '$premium_channel_cleanup',
+            ]}
 
-            user.status = UserStatus.ACTIVE
-            user.ban_reason = None
-            user.warning_count = 0
-            user.daily_request_count = 0
-            user.last_warning_date = None
-            user.updated_at = datetime.now(UTC)
-            logger.info(f"User {user_id} unbanned and request counters reset")
-
-        return success, ErrorMessageFormatter.format_success("User unbanned successfully! Request counters have been reset.") if success else ErrorMessageFormatter.format_failed("to unban user"), user
+        collection = await self.get_collection()
+        doc = await self.db_pool.execute_with_retry(
+            collection.find_one_and_update, {'_id': user_id, **selector},
+            [{'$set': fields}], return_document=True,
+        )
+        if doc is None:
+            return None
+        await self.cache_invalidator.invalidate_user_and_banned(user_id)
+        await self.cache_invalidator.invalidate_premium_status(user_id)
+        await self.cache_invalidator.invalidate_user_stats()
+        await self.refresh_banned_users_cache()
+        return self._dict_to_entity(doc)
 
     async def get_banned_users(self) -> List[int]:
         """Get all banned user IDs with proper cache key"""
@@ -312,6 +343,25 @@ class UserRepository(BaseRepository[User], AggregationMixin):
         logger.debug(f"Refreshed banned users cache: {len(banned_ids)} users")
         return banned_ids
 
+    async def iter_user_access_report(self, *, banned: bool):
+        """Stream current MongoDB rows with just the fields shown to an admin."""
+        collection = await self.get_collection()
+        if banned:
+            cursor = collection.find(
+                {'status': 'banned'}, {'name': 1, 'ban_reason': 1, 'banned_at': 1, 'warning_count': 1},
+            ).sort([('banned_at', -1), ('_id', 1)]).allow_disk_use(True)
+        else:
+            cursor = collection.aggregate([
+                {'$match': {'is_premium': True, 'status': {'$ne': 'banned'}}},
+                {'$project': {'name': 1, 'premium_activation_date': 1, 'premium_expiry_date': {
+                    '$convert': {'input': '$premium_expiry_date', 'to': 'date', 'onError': None, 'onNull': None},
+                }}},
+                {'$match': {'$expr': {'$gt': ['$premium_expiry_date', '$$NOW']}}},
+                {'$sort': {'premium_expiry_date': 1, '_id': 1}},
+            ], allowDiskUse=True)
+        async for row in cursor:
+            yield row
+
     async def update_premium_status(
         self,
         user_id: int,
@@ -323,6 +373,9 @@ class UserRepository(BaseRepository[User], AggregationMixin):
         user = await self.get_user(user_id, use_cache=False)
         if not user:
             return False, ErrorMessageFormatter.format_not_found("User") + " in database.", None
+
+        if is_premium and user.status == UserStatus.BANNED:
+            return False, ErrorMessageFormatter.format_error('Unban the user before granting premium.'), user
 
         # A stale raw flag does not make an expired grant active. Never use
         # a cached profile to decide whether a grant/removal is a no-op.
@@ -367,8 +420,10 @@ class UserRepository(BaseRepository[User], AggregationMixin):
 
         if not is_premium:
             update_data['daily_retrieval_count'] = 0
+            update_data.update(premium_channel_cleanup_fields(self.premium_channel_ids))
         selector: Dict[str, Any] = {'_id': user_id}
         if is_premium:
+            selector['status'] = {'$ne': UserStatus.BANNED.value}
             # Recheck at the write: concurrent grants must have one winner,
             # and must not shorten/overwrite an already active subscription.
             selector['$or'] = [
@@ -380,10 +435,13 @@ class UserRepository(BaseRepository[User], AggregationMixin):
             ]
         else:
             selector['is_premium'] = True
+        mutation = {'$set': update_data}
+        if is_premium:
+            mutation['$unset'] = {'premium_channel_cleanup': ''}
         collection = await self.get_collection()
         try:
             result = await self.db_pool.execute_with_retry(
-                collection.find_one_and_update, selector, {'$set': update_data},
+                collection.find_one_and_update, selector, mutation,
                 return_document=True,
             )
         except Exception:
@@ -530,7 +588,8 @@ class UserRepository(BaseRepository[User], AggregationMixin):
                         "is_premium": False,
                         "premium_activation_date": None,
                         "premium_expiry_date": None,
-                        "updated_at": datetime.now(UTC)
+                        "updated_at": datetime.now(UTC),
+                        **premium_channel_cleanup_fields(self.premium_channel_ids),
                     }}
                 )
 
@@ -923,6 +982,7 @@ class UserRepository(BaseRepository[User], AggregationMixin):
             await self.cache_invalidator.invalidate_user_stats()
         active_premium_match = {
             "is_premium": True,
+            "status": {"$ne": UserStatus.BANNED.value},
             "$expr": {
                 "$gt": ["$premium_expiry_normalized", "$$NOW"]
             },
@@ -1267,31 +1327,10 @@ class UserRepository(BaseRepository[User], AggregationMixin):
                 or user.warning_count < _feature_config.request_warning_limit):
             return False, user
 
-        update_data = {
-            'status': UserStatus.BANNED.value,
-            'ban_reason': 'Over request warning limit',
-            'updated_at': datetime.now(UTC)
-        }
-
-        collection = await self.get_collection()
-        result = await self.db_pool.execute_with_retry(
-            collection.update_one,
-            {'_id': user_id, 'status': {'$ne': UserStatus.BANNED.value},
-             'warning_count': {'$gte': _feature_config.request_warning_limit}},
-            {'$set': update_data},
+        updated = await self._write_ban(
+            user_id, 'Over request warning limit', min_warnings=_feature_config.request_warning_limit,
         )
-        success = result.matched_count > 0
-
-        if success:
-            await self.cache_invalidator.invalidate_user_and_banned(user_id)
-            await self.cache_invalidator.invalidate_user_stats()
-            await self.refresh_banned_users_cache()
-            user.status = UserStatus.BANNED
-            user.ban_reason = 'Over request warning limit'
-            user.updated_at = update_data['updated_at']
-            logger.info(f"User {user_id} auto-banned for request abuse")
-
-        return success, user
+        return updated is not None, updated or user
 
     async def reset_daily_counters(self) -> int:
         """Deprecated compatibility API: daily quota rollover is lazy and atomic.

@@ -5,11 +5,12 @@ import re
 import shlex
 import signal
 import tempfile
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Dict, List
 
-from pyrogram import Client, filters
+from pyrogram import Client, enums, filters
 from pyrogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup
 
 from core.cache.config import CacheKeyGenerator
@@ -24,8 +25,9 @@ from core.utils.error_formatter import ErrorMessageFormatter
 from core.utils.helpers import format_file_size
 from core.utils.logger import get_logger
 from core.utils.performance import performance_monitor
-from core.utils.validators import admin_only, owner_only
+from core.utils.validators import admin_only, is_premium_valid, normalize_expiry_date, owner_only
 from handlers.commands_handlers.base import BaseCommandHandler
+from repositories.user import UserStatus
 
 logger = get_logger(__name__)
 
@@ -531,6 +533,69 @@ class AdminCommandHandler(BaseCommandHandler):
         await message.reply_text(text)
 
     @admin_only
+    async def banned_users_command(self, client: Client, message: Message):
+        await self._send_user_access_report(message, banned=True)
+
+    @admin_only
+    async def premium_users_command(self, client: Client, message: Message):
+        await self._send_user_access_report(message, banned=False)
+
+    @staticmethod
+    def _report_date(value):
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError:
+                return 'Unknown'
+        if isinstance(value, datetime):
+            return f'{normalize_expiry_date(value).astimezone(UTC):%Y-%m-%d %H:%M UTC}'
+        return 'Unknown'
+
+    async def _send_user_access_report(self, message: Message, *, banned: bool):
+        if message.chat.type != enums.ChatType.PRIVATE:
+            await message.reply_text('Open a private chat with the bot to view this report.')
+            return
+
+        title = 'Banned users' if banned else 'Active premium users'
+        filename = 'banned-users.txt' if banned else 'premium-users.txt'
+        try:
+            with tempfile.TemporaryDirectory(prefix='user-access-report-') as folder:
+                report = Path(folder) / filename
+                preview = []
+                units_left = 3900  # Leave room for the heading within Telegram's limit.
+                count = 0
+                with report.open('w', encoding='utf-8') as output:
+                    output.write(f'{title}\n')
+                    async for user in self.bot.user_repo.iter_user_access_report(banned=banned):
+                        count += 1
+                        name = ' '.join(str(user.get('name') or 'Unknown').splitlines())
+                        row = f"\n{user['_id']} | {name}\n"
+                        if banned:
+                            reason = ' '.join(str(user.get('ban_reason') or 'No reason provided').splitlines())
+                            row += (f"Banned on {self._report_date(user.get('banned_at'))}\n"
+                                    f"Reason: {reason}\nWarnings: {user.get('warning_count', 0)}\n")
+                        else:
+                            row += (f"Activated {self._report_date(user.get('premium_activation_date'))}\n"
+                                    f"Expires {self._report_date(user.get('premium_expiry_date'))}\n")
+                        output.write(row)
+                        if units_left >= 0:
+                            units_left -= len(row.encode('utf-16-le')) // 2
+                            if units_left >= 0:
+                                preview.append(row)
+                heading = f'{title} ({count:,})'
+                if units_left >= 0:
+                    await message.reply_text(heading + '\n' + ''.join(preview), parse_mode=enums.ParseMode.DISABLED,
+                                             protect_content=True)
+                else:
+                    await telegram_api.call_api(
+                        message.reply_document, str(report), caption=heading,
+                        parse_mode=enums.ParseMode.DISABLED, protect_content=True, chat_id=message.chat.id,
+                    )
+        except Exception as error:
+            logger.warning('Could not deliver %s report (%s)', title.lower(), type(error).__name__)
+            await message.reply_text('Could not load or send this report. Please try again.')
+
+    @admin_only
     async def ban_command(self, client: Client, message: Message):
         """Ban a user"""
         # Parse command with quoted arguments
@@ -557,17 +622,22 @@ class AdminCommandHandler(BaseCommandHandler):
             return
 
         # Ban the user
+        channels = getattr(self.bot, 'premium_channel_service', None)
         try:
-            success, msg, user_data = await self.bot.user_repo.ban_user(target_user_id, reason)
+            async with channels.user_lock(target_user_id) if channels else nullcontext():
+                success, msg, user_data = await self.bot.user_repo.ban_user(target_user_id, reason)
         except Exception as e:
             logger.error(f"Error occurred while banning user: {e}")
             await message.reply_text(ErrorMessageFormatter.format_error(USER_ACCESS_RETRY_MESSAGE))
             return
 
         await message.reply_text(msg)
+        if channels and user_data and (success or user_data.status == UserStatus.BANNED):
+            await self._reconcile_moderated_channels(message, channels, target_user_id)
 
         if success and user_data:
             await self.bot.cache_invalidator.invalidate_user_cache(target_user_id)
+            reason = user_data.ban_reason or reason
             # Notify the banned user
             ban_notification = (
                 ErrorMessageFormatter.format_access_denied("You have been banned from using this bot") + "\n"
@@ -612,26 +682,21 @@ class AdminCommandHandler(BaseCommandHandler):
             return
 
         # Unban the user
+        channels = getattr(self.bot, 'premium_channel_service', None)
         try:
-            success, msg, user_data = await self.bot.user_repo.unban_user(target_user_id)
+            async with channels.user_lock(target_user_id) if channels else nullcontext():
+                success, msg, user_data = await self.bot.user_repo.unban_user(target_user_id)
         except Exception as e:
             logger.error(f"Error occurred while unbanning user: {e}")
             await message.reply_text(ErrorMessageFormatter.format_error(USER_ACCESS_RETRY_MESSAGE))
             return
 
         await message.reply_text(msg)
+        if channels and user_data and (success or user_data.status != UserStatus.BANNED):
+            await self._reconcile_moderated_channels(message, channels, target_user_id)
 
         if success and user_data:
             await self.bot.cache_invalidator.invalidate_user_cache(target_user_id)
-            # Notify the user
-            unban_notification = (
-                ErrorMessageFormatter.format_success("You have been unbanned!", title="Unbanned") + "\n"
-                f"You can now use the bot again.\n"
-                f"<b>Date:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-                "Welcome back!"
-            )
-
-            notification_sent = await self._notify_user(client, target_user_id, unban_notification)
 
             # Log to admin channel
             if self.bot.config.LOG_CHANNEL:
@@ -640,7 +705,6 @@ class AdminCommandHandler(BaseCommandHandler):
                         f"#UserUnbanned\n\n"
                         f"<b>User:</b> <code>{target_user_id}</code> ({html.escape(str(user_data.name))})\n"
                         f"<b>Admin:</b> {message.from_user.mention}\n"
-                        f"<b>Notification:</b> {ErrorMessageFormatter.format_success('Sent', include_prefix=False) if notification_sent else ErrorMessageFormatter.format_failed('Failed', include_prefix=False)}\n"
                         f"<b>Date:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
                     )
                     await telegram_api.call_api(
@@ -651,6 +715,16 @@ class AdminCommandHandler(BaseCommandHandler):
                     )
                 except Exception as e:
                     logger.error(f"Failed to log unban action: {e}")
+
+    async def _reconcile_moderated_channels(self, message, channels, user_id):
+        try:
+            pending = await channels.reconcile_user_access(user_id)
+        except Exception as error:
+            logger.warning('Premium channel updates for user %s will retry (%s)', user_id, type(error).__name__)
+            await message.reply_text('The hourly job will retry the premium channel updates.')
+            return
+        if pending:
+            await message.reply_text(f'The hourly job will retry access updates for {len(pending)} premium channel(s).')
 
     @admin_only
     async def add_premium_command(self, client: Client, message: Message):
@@ -694,9 +768,11 @@ class AdminCommandHandler(BaseCommandHandler):
 
         # Pass the effective value explicitly so storage, admin output, user
         # notification, and logging cannot drift from one another.
-        success, msg, user_data = await self.bot.user_repo.update_premium_status(
-            target_user_id, True, duration_days=duration_days
-        )
+        channels = getattr(self.bot, 'premium_channel_service', None)
+        async with channels.user_lock(target_user_id) if channels else nullcontext():
+            success, msg, user_data = await self.bot.user_repo.update_premium_status(
+                target_user_id, True, duration_days=duration_days
+            )
 
         if success and user_data and user_data.premium_expiry_date:
             msg += (
@@ -721,6 +797,14 @@ class AdminCommandHandler(BaseCommandHandler):
             )
 
             notification_sent = await self._notify_user(client, target_user_id, premium_notification)
+            if channels:
+                if notification_sent:
+                    await self._send_premium_channel_invites(message, channels, target_user_id)
+                else:
+                    await message.reply_text(
+                        'The bot could not DM this user. Ask them to start or unblock the bot, then repeat /addpremium.',
+                        parse_mode=enums.ParseMode.DISABLED,
+                    )
 
             # Log to admin channel
             if self.bot.config.LOG_CHANNEL:
@@ -741,6 +825,18 @@ class AdminCommandHandler(BaseCommandHandler):
                     )
                 except Exception as e:
                     logger.error(f"Failed to log premium addition: {e}")
+        elif (channels and user_data and user_data.status != UserStatus.BANNED
+              and is_premium_valid(user_data.is_premium, user_data.premium_expiry_date)):
+            # Retrying an active grant can deliver missing links without changing its expiry.
+            await self._send_premium_channel_invites(message, channels, target_user_id)
+
+    async def _send_premium_channel_invites(self, message, channels, user_id):
+        try:
+            summary = await channels.send_invites(user_id)
+        except Exception as error:
+            logger.warning('Could not complete premium invites for user %s (%s)', user_id, type(error).__name__)
+            summary = 'Premium channel delivery could not finish. Repeat /addpremium to retry the invites.'
+        await message.reply_text(summary, parse_mode=enums.ParseMode.DISABLED)
 
     @admin_only
     async def remove_premium_command(self, client: Client, message: Message):
@@ -756,12 +852,26 @@ class AdminCommandHandler(BaseCommandHandler):
             return
 
         # Remove premium status
-        success, msg, user_data = await self.bot.user_repo.update_premium_status(target_user_id, False)
+        channels = getattr(self.bot, 'premium_channel_service', None)
+        async with channels.user_lock(target_user_id) if channels else nullcontext():
+            success, msg, user_data = await self.bot.user_repo.update_premium_status(target_user_id, False)
 
         await message.reply_text(msg)
 
         if success and user_data:
             await self.bot.cache_invalidator.invalidate_user_cache(target_user_id)
+            if channels:
+                try:
+                    remaining = await channels.reconcile_user_access(target_user_id)
+                    if remaining:
+                        await message.reply_text(
+                            f'Channel access cleanup is pending for {len(remaining)} channel(s). The hourly job will retry.',
+                            parse_mode=enums.ParseMode.DISABLED,
+                        )
+                except Exception as error:
+                    logger.warning('Premium channel cleanup for user %s will retry (%s)',
+                                   target_user_id, type(error).__name__)
+                    await message.reply_text('The hourly job will retry channel access cleanup.')
             # Notify the user
             premium_removal_notification = (
                 "📋 <b>Your premium subscription has been removed</b>\n\n"

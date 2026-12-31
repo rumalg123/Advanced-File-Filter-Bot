@@ -6,6 +6,7 @@ import re
 from core.cache.redis_cache import CacheManager
 from repositories.bot_settings import BotSettingsRepository
 from core.utils.logger import get_logger
+from core.utils.premium_channel_config import parse_premium_channel_ids
 from core.utils.subscription_config import parse_subscription_targets
 
 logger = get_logger(__name__)
@@ -283,6 +284,18 @@ class BotSettingsService:
             'min': 1,
             'max': 36500,
         },
+        'PREMIUM_CHANNELS': {
+            'type': 'list',
+            'default': [],
+            'description': 'Comma-separated IDs of private premium channels. The bot needs Invite Users and Ban Users permissions in each channel. Restart to apply.',
+            'category': 'premium',
+        },
+        'PREMIUM_CHANNEL_ACCESS': {
+            'type': 'bool',
+            'default': False,
+            'description': 'Send private channel invites, remove channel access when premium ends, and sync bot bans and unbans to premium channels. Restart to apply.',
+            'category': 'premium',
+        },
         'NON_PREMIUM_DAILY_LIMIT': {
             'min': 0,
             'type': 'int',
@@ -452,8 +465,7 @@ class BotSettingsService:
                     env_value = os.environ.get(alias) if alias else None
 
                 if env_value is not None:
-                    value = (parse_subscription_targets(env_value) if key in {'AUTH_CHANNEL', 'AUTH_GROUPS'}
-                             else self._parse_value(env_value, metadata['type']))
+                    value = self._parse_setting_value(key, env_value, metadata)
                 else:
                     value = default
 
@@ -481,8 +493,7 @@ class BotSettingsService:
             if key in db_settings:
                 stored_value = db_settings[key].value
                 try:
-                    stored_value = (parse_subscription_targets(stored_value) if key in {'AUTH_CHANNEL', 'AUTH_GROUPS'}
-                                    else self._parse_value(stored_value, metadata['type'], strict=True))
+                    stored_value = self._parse_setting_value(key, stored_value, metadata, strict=True)
                     stored_value = self._validate_value_bounds(
                         key, stored_value, metadata
                     )
@@ -526,6 +537,8 @@ class BotSettingsService:
             return await self.channel_repo.get_active_channel_ids()
         setting = await self.settings_repo.get_setting(key)
         if setting:
+            if key == 'PREMIUM_CHANNELS':
+                return parse_premium_channel_ids(setting.value)
             return (parse_subscription_targets(setting.value) if key in {'AUTH_CHANNEL', 'AUTH_GROUPS'}
                     else setting.value)
 
@@ -545,8 +558,7 @@ class BotSettingsService:
         metadata = self.SETTINGS_METADATA[key]
 
         # Validate and parse value
-        parsed_value = (parse_subscription_targets(value) if key in {'AUTH_CHANNEL', 'AUTH_GROUPS'}
-                        else self._parse_value(value, metadata['type'], strict=True))
+        parsed_value = self._parse_setting_value(key, value, metadata, strict=True)
         if key == 'CHANNELS':
             from repositories.channel import ChannelRepository
             parsed_value = ChannelRepository.normalize_channel_ids(value)
@@ -562,6 +574,15 @@ class BotSettingsService:
                 self.telegram_client, parsed_value,
                 expected_type='channel' if key == 'AUTH_CHANNEL' else 'group'
             )
+        if key == 'PREMIUM_CHANNELS' and parsed_value:
+            from core.services.premium_channels import inspect_premium_channel
+
+            if self.telegram_client is None:
+                raise ValueError('Open /bsetting in the running bot to verify premium channel access.')
+            for channel_id in parsed_value:
+                await inspect_premium_channel(self.telegram_client, channel_id)
+        if key == 'PREMIUM_CHANNEL_ACCESS' and parsed_value and not await self.get_setting('PREMIUM_CHANNELS'):
+            raise ValueError('Add at least one private channel under Premium Channel IDs first.')
         if key == 'DATABASE_GLOBAL_OWNER_REGISTRY':
             policy = await self.owner_registry_policy()
             if not policy['editable']:
@@ -600,6 +621,13 @@ class BotSettingsService:
         if key == 'DATABASE_GLOBAL_OWNER_REGISTRY':
             default = (await self.owner_registry_policy())['default']
         return await self.update_setting(key, default)
+
+    def _parse_setting_value(self, key, value, metadata, *, strict=False):
+        if key in {'AUTH_CHANNEL', 'AUTH_GROUPS'}:
+            return parse_subscription_targets(value)
+        if key == 'PREMIUM_CHANNELS':
+            return parse_premium_channel_ids(value)
+        return self._parse_value(value, metadata['type'], strict=strict)
 
     def _parse_value(self, value: Any, value_type: str, *, strict: bool = False) -> Any:
         """Parse value based on type"""

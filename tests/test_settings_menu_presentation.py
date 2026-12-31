@@ -104,7 +104,7 @@ async def test_retired_database_rows_and_old_buttons_cannot_reopen_or_modify_set
         'editable': False, 'default': False, 'bound': False, 'note': 'QA single source',
     })
     settings = await service.get_all_settings()
-    assert len(settings) == 65
+    assert len(settings) == 67
     assert retired.isdisjoint(settings)
     handler = handler_with(settings)
     handler.settings_service = service

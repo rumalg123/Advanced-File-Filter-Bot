@@ -29,6 +29,8 @@ class UserCallbackHandler(BaseCommandHandler):
             help_text += (
                 "\n<b>Admin Commands:</b>\n"
                 "• /users - Total users count\n"
+                "• /bannedusers - View banned users in private chat\n"
+                "• /premiumusers - View active premium users in private chat\n"
                 "• /broadcast - Broadcast message\n"
                 "• /ban <user_id> - Ban user\n"
                 "• /unban <user_id> - Unban user\n"
